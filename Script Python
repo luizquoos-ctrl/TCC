@@ -1,0 +1,319 @@
+import numpy as np
+import pandas as pd
+import subprocess
+import os
+
+# =========================================================
+# CONFIG (ajuste no seu PC)
+# =========================================================
+oplrun_path = r"C:\Program Files\IBM\ILOG\CPLEX_Studio201\opl\bin\x64_win64\oplrun.exe"
+
+model_path_MIP = r"C:\Users\luizq\opl\Projeto\Julio variaveis Aecio.mod"   # ED1 -> MIP
+model_path_BIP = r"C:\Users\luizq\opl\BIP\BIP.mod"
+
+static_dat_MIP   = r"C:\Users\luizq\opl\Projeto\static_MIP.dat"
+static_dat_BIP   = r"C:\Users\luizq\opl\BIP\static_BIP.dat"
+instance_dat_MIP = r"C:\Users\luizq\opl\Projeto\instance_MIP.dat"
+instance_dat_BIP = r"C:\Users\luizq\opl\BIP\instance_BIP.dat"
+
+arquivo_excel = r"C:\Users\luizq\opl\CPLEX\PMI1_alarmes_e_eventos.xlsx"
+
+# Pesos (fixos)
+W1, W2, W3 = 9, 3, 1
+
+# Simulação
+num_execucoes = 1000
+valores_faltas = list(range(1, 6))
+valores_falsos = list(range(1, 5))  # 0->1
+valores_falhos = list(range(1, 5))  # 1->0
+
+seed_rng = 123
+
+# Saída
+salvar_csv = True
+csv_out_path = "resultados_simulacao.csv"
+
+
+# =========================================================
+# Leitura única do Excel
+# =========================================================
+def carregar_base_e_grupos(xlsx_path: str):
+    df = pd.read_excel(xlsx_path, header=None, engine="openpyxl")
+
+    # Grupos: títulos na linha 0, índices na linha 2, colunas G..LV (6..333)
+    titulos = pd.Series(df.iloc[0, 6:334]).ffill()
+    nums = df.iloc[2, 6:334].astype(int).to_numpy()
+
+    agrupados = {}
+    for t in titulos.unique():
+        mask = (titulos == t).to_numpy()
+        agrupados[t] = nums[mask].tolist()
+
+    grupo_por_indice = {n: t for t, lst in agrupados.items() for n in lst}
+
+    # Matriz: linhas a partir da 4ª linha (índice 3), colunas G..LV.
+    # Última linha é BigM/Mi.
+    mat_all = df.iloc[3:, 6:334]
+    Entradas = mat_all.iloc[:-1, :].astype(int).to_numpy()  # alarmes x diagnósticos
+    BigM = mat_all.iloc[-1, :].astype(int).to_numpy()       # Mi = |Ai|
+
+    return Entradas, BigM, grupo_por_indice
+
+
+# =========================================================
+# Pré-cálculo de setD e setE
+# =========================================================
+def precomputar_sets(Entradas: np.ndarray):
+    NbJAlarmes, NbIDiagnostico = Entradas.shape
+
+    setD = []
+    for j in range(NbJAlarmes):
+        idx = np.where(Entradas[j, :] != 0)[0] + 1
+        setD.append(idx.tolist())
+
+    setE = []
+    for i in range(NbIDiagnostico):
+        idx = np.where(Entradas[:, i] != 0)[0] + 1
+        setE.append(idx.tolist())
+
+    return NbIDiagnostico, NbJAlarmes, setD, setE
+
+
+def fmt_set_list(list_of_lists):
+    return "[\n" + ",\n".join("{"+(" ".join(map(str, lst)))+"}" for lst in list_of_lists) + "\n];\n"
+
+
+# =========================================================
+# Escrita dos .dat (estático e dinâmico)
+# =========================================================
+def escrever_static_dat(path, NbIDiagnostico, NbJAlarmes, setD, setE,
+                        W1=9, W2=3, W3=1,
+                        BigM=None, include_bigM=True):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(f"NbIDiagnostico = {NbIDiagnostico};\n")
+        f.write(f"NbJAlarmes = {NbJAlarmes};\n\n")
+        f.write("setD = " + fmt_set_list(setD) + "\n")
+        f.write("setE = " + fmt_set_list(setE) + "\n")
+        f.write(f"W1 = {W1};\nW2 = {W2};\nW3 = {W3};\n\n")
+        if include_bigM:
+            if BigM is None:
+                raise ValueError("BigM não fornecido.")
+            f.write(f"BigM = [{', '.join(map(str, BigM))}];\n\n")
+
+
+def escrever_instance_dat(path, e_vec: np.ndarray):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(f"e = [{', '.join(map(str, e_vec.astype(int).tolist()))}];\n")
+
+
+# =========================================================
+# Geração controlada: faltas + falsos + falhos
+# =========================================================
+def gerar_e_base(Entradas: np.ndarray, num_faltas: int, rng):
+    NbJAlarmes, NbIDiagnostico = Entradas.shape
+    idx_diag0 = rng.choice(NbIDiagnostico, size=num_faltas, replace=False)  # 0-based
+    e_base = (Entradas[:, idx_diag0].sum(axis=1) > 0).astype(int)
+    faltas_1based = (idx_diag0 + 1).tolist()
+    return e_base, faltas_1based
+
+
+def aplicar_falsos_falhos(e_base: np.ndarray, num_falsos: int, num_falhos: int, rng):
+    zeros = np.where(e_base == 0)[0]
+    ones = np.where(e_base == 1)[0]
+
+    if num_falsos > len(zeros):
+        raise ValueError(f"Impossível inserir {num_falsos} falsos: só há {len(zeros)} zeros disponíveis.")
+    if num_falhos > len(ones):
+        raise ValueError(f"Impossível inserir {num_falhos} falhos: só há {len(ones)} uns disponíveis.")
+
+    idx_falsos0 = rng.choice(zeros, size=num_falsos, replace=False) if num_falsos else np.array([], dtype=int)
+    idx_falhos0 = rng.choice(ones, size=num_falhos, replace=False) if num_falhos else np.array([], dtype=int)
+
+    e = e_base.copy()
+    e[idx_falsos0] = 1
+    e[idx_falhos0] = 0
+
+    falsos_1based = (idx_falsos0 + 1).tolist()
+    falhos_1based = (idx_falhos0 + 1).tolist()
+
+    return e, falsos_1based, falhos_1based
+
+
+def gerar_instancia_controlada(Entradas: np.ndarray, num_faltas: int, num_falsos: int, num_falhos: int,
+                               rng, max_tries=200):
+    for _ in range(max_tries):
+        e_base, faltas = gerar_e_base(Entradas, num_faltas, rng)
+        zeros = np.count_nonzero(e_base == 0)
+        ones = np.count_nonzero(e_base == 1)
+
+        if num_falsos <= zeros and num_falhos <= ones:
+            e, falsos, falhos = aplicar_falsos_falhos(e_base, num_falsos, num_falhos, rng)
+            return e, faltas, falsos, falhos
+
+    raise RuntimeError("Não consegui gerar instância com esses parâmetros (reduza falsos/falhos ou aumente max_tries).")
+
+
+# =========================================================
+# Execução OPL (stdout)
+# =========================================================
+def rodar_opl(model_path, static_dat, instance_dat, cwd):
+    cmd = f'"{oplrun_path}" "{model_path}" "{static_dat}" "{instance_dat}"'
+    p = subprocess.run(cmd, capture_output=True, text=True, shell=True, cwd=cwd)
+    return p
+
+
+# =========================================================
+# Parsing do stdout do OPL
+# =========================================================
+def parse_lista_bruta(txt):
+    txt = txt.strip()
+    if txt == "[]":
+        return []
+    txt = txt.strip("[]").strip()
+    if not txt:
+        return []
+    return [int(x.strip()) for x in txt.split(",") if x.strip()]
+
+
+def extrair_resultados(saida_opl: str):
+    """
+    Espera que o stdout contenha linhas:
+      Faltas encontradas: [...]
+      Falsos encontrados: [...]
+      Falhos encontrados: [...]
+      Ruidos encontrados: [...]
+    """
+    out = {"faltas": [], "falsos": [], "falhos": [], "ruidos": []}
+
+    for linha in saida_opl.splitlines():
+        linha = linha.strip()
+        if linha.startswith("Faltas encontradas:"):
+            out["faltas"] = sorted(parse_lista_bruta(linha.split(":", 1)[1]))
+        elif linha.startswith("Falsos encontrados:"):
+            out["falsos"] = sorted(parse_lista_bruta(linha.split(":", 1)[1]))
+        elif linha.startswith("Falhos encontrados:"):
+            out["falhos"] = sorted(parse_lista_bruta(linha.split(":", 1)[1]))
+        elif linha.startswith("Ruidos encontrados:"):
+            out["ruidos"] = sorted(parse_lista_bruta(linha.split(":", 1)[1]))
+
+    out["ruidos"] = sorted(set(out["ruidos"]))
+    return out
+
+
+def comparar_resultados(saida_opl: str, faltas_simuladas, falsos_simulados, falhos_simulados, grupo_por_indice):
+    achou = extrair_resultados(saida_opl)
+
+    # Diagnóstico por grupo
+    faltas_sim_set = set(grupo_por_indice.get(i) for i in faltas_simuladas if i in grupo_por_indice)
+    faltas_ach_set = set(grupo_por_indice.get(i) for i in achou["faltas"] if i in grupo_por_indice)
+    acerto_faltas = (faltas_sim_set == faltas_ach_set)
+
+    # falsos/falhos por índice (controle exato)
+    acerto_falsos = (sorted(falsos_simulados) == sorted(achou["falsos"]))
+    acerto_falhos = (sorted(falhos_simulados) == sorted(achou["falhos"]))
+
+    # união ruídos
+    ruidos_sim = sorted(set(falsos_simulados + falhos_simulados))
+    acerto_ruidos = (ruidos_sim == achou["ruidos"])
+
+    return {
+        "acerto_faltas": acerto_faltas,
+        "acerto_falsos": acerto_falsos,
+        "acerto_falhos": acerto_falhos,
+        "acerto_ruidos": acerto_ruidos,
+        "faltas_encontradas": achou["faltas"],
+        "falsos_encontrados": achou["falsos"],
+        "falhos_encontrados": achou["falhos"],
+        "ruidos_encontrados": achou["ruidos"],
+    }
+
+
+# =========================================================
+# Uma execução (roda MIP e BIP) - sem TXT, usando stdout
+# =========================================================
+def rodar_uma_execucao(Entradas, grupo_por_indice, num_faltas, num_falsos, num_falhos, rng):
+    e, faltas, falsos, falhos = gerar_instancia_controlada(Entradas, num_faltas, num_falsos, num_falhos, rng)
+
+    # escreve instance.dat pros dois modelos
+    escrever_instance_dat(instance_dat_MIP, e)
+    escrever_instance_dat(instance_dat_BIP, e)
+
+    # roda modelos
+    p_mip = rodar_opl(model_path_MIP, static_dat_MIP, instance_dat_MIP, cwd=os.path.dirname(model_path_MIP))
+    p_bip = rodar_opl(model_path_BIP, static_dat_BIP, instance_dat_BIP, cwd=os.path.dirname(model_path_BIP))
+
+    # checa execução
+    if p_mip.returncode != 0:
+        raise RuntimeError(f"MIP falhou.\nSTDOUT:\n{p_mip.stdout}\nSTDERR:\n{p_mip.stderr}")
+    if p_bip.returncode != 0:
+        raise RuntimeError(f"BIP falhou.\nSTDOUT:\n{p_bip.stdout}\nSTDERR:\n{p_bip.stderr}")
+
+    saida_MIP = p_mip.stdout
+    saida_BIP = p_bip.stdout
+
+    res_MIP = comparar_resultados(saida_MIP, faltas, falsos, falhos, grupo_por_indice)
+    res_BIP = comparar_resultados(saida_BIP, faltas, falsos, falhos, grupo_por_indice)
+
+    return {
+        "num_faltas": num_faltas,
+        "num_falsos": num_falsos,
+        "num_falhos": num_falhos,
+        "faltas_simuladas": faltas,
+        "falsos_simulados": falsos,
+        "falhos_simulados": falhos,
+
+        "acerto_faltas_MIP": res_MIP["acerto_faltas"],
+        "acerto_falsos_MIP": res_MIP["acerto_falsos"],
+        "acerto_falhos_MIP": res_MIP["acerto_falhos"],
+        "acerto_ruidos_MIP": res_MIP["acerto_ruidos"],
+
+        "acerto_faltas_BIP": res_BIP["acerto_faltas"],
+        "acerto_falsos_BIP": res_BIP["acerto_falsos"],
+        "acerto_falhos_BIP": res_BIP["acerto_falhos"],
+        "acerto_ruidos_BIP": res_BIP["acerto_ruidos"],
+
+        # opcional (p/ análise posterior; pode comentar pra reduzir o CSV)
+        "faltas_encontradas_MIP": res_MIP["faltas_encontradas"],
+        "faltas_encontradas_BIP": res_BIP["faltas_encontradas"],
+        "falsos_encontrados_MIP": res_MIP["falsos_encontrados"],
+        "falsos_encontrados_BIP": res_BIP["falsos_encontrados"],
+        "falhos_encontrados_MIP": res_MIP["falhos_encontrados"],
+        "falhos_encontrados_BIP": res_BIP["falhos_encontrados"],
+    }
+
+
+# =========================================================
+# MAIN - sem prints e sem plots
+# =========================================================
+if __name__ == "__main__":
+    Entradas, BigM, grupo_por_indice = carregar_base_e_grupos(arquivo_excel)
+    NbIDiagnostico, NbJAlarmes, setD, setE = precomputar_sets(Entradas)
+
+    # escreve static.dat 1x (MIP precisa BigM, BIP não)
+    escrever_static_dat(static_dat_MIP, NbIDiagnostico, NbJAlarmes, setD, setE,
+                        W1=W1, W2=W2, W3=W3, BigM=BigM, include_bigM=True)
+    escrever_static_dat(static_dat_BIP, NbIDiagnostico, NbJAlarmes, setD, setE,
+                        W1=W1, W2=W2, W3=W3, BigM=None, include_bigM=False)
+
+    rng = np.random.default_rng(seed_rng)
+
+    todos = []
+    iter_global = 0
+
+    for nf in valores_faltas:
+        for nfalse in valores_falsos:
+            for nfalho in valores_falhos:
+                for k in range(num_execucoes):
+                    iter_global += 1
+                    r = rodar_uma_execucao(Entradas, grupo_por_indice, nf, nfalse, nfalho, rng=rng)
+                    r["execucao"] = k + 1
+                    r["iteracao_global"] = iter_global
+                    todos.append(r)
+
+    df_resultados = pd.DataFrame(todos)
+
+    if salvar_csv:
+        df_resultados.to_csv(csv_out_path, index=False)
+
