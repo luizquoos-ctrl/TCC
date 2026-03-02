@@ -1,0 +1,165 @@
+/*********************************************
+ * OPL 20.1.0.0 Model
+ * Author: luizq
+ * Creation Date: 28 de abr de 2025 at 15:12:35
+ *********************************************/
+
+// Parâmetros
+int NbIDiagnostico = ...;  /* Índice de diagnósticos */
+int NbJAlarmes = ...;      /* Número de alarmes e eventos de DJ */
+
+range IDiagnostico = 1..NbIDiagnostico;  // Intervalo de diagnósticos
+range JAlarmes = 1..NbJAlarmes;          // Intervalo de alarmes
+
+// Conjuntos
+{int} setD[JAlarmes] = ...;  // Índices dos diagnósticos associados ao evento j
+{int} setE[IDiagnostico] = ...;  // Índices dos eventos e alarmes de DJ associados a i
+
+// Parâmetros adicionais
+int e[JAlarmes] = ...;  // É igual a 1 se o alarme j é acionado
+int W1 = ...;  // Pesos da função objetivo
+int W2 = ...;
+int W3 = ...;
+//int BigM[IDiagnostico] = ...;  // Número grande
+float epsilon = 0.00001;  // Valor mínimo para considerar as variáveis ativas
+
+// Variáveis de decisão
+dvar boolean d[IDiagnostico];  // Variável binária de diagnóstico
+dvar boolean s[JAlarmes];      // Variável binária de evento falso
+dvar boolean f[JAlarmes];      // Variável binária de evento falho
+//dvar boolean vd[IDiagnostico]; // Variável binária de diagnóstico falho
+dvar float+ FO;  // Função objetivo
+
+// Parâmetros de execução do CPLEX
+execute PARAMS {
+  cplex.tilim = 300;
+  cplex.mipemphasis = 4;
+}
+
+// Função objetivo
+minimize 
+   W1 * (sum (j in JAlarmes) s[j]) + 
+   W2 * (sum (j in JAlarmes) f[j]) + 
+   W3 * (sum (i in IDiagnostico) d[i]); 
+
+// Restrições
+subject to {
+   // Restrições para diagnósticos
+   //forall(i in IDiagnostico)
+      //sum(i in IDiagnostico) d[i] >= 1;
+
+   // Restrições para alarmes falsos
+   forall(j in JAlarmes)
+      s[j] + sum(i in setD[j]) d[i] >= e[j];
+
+   // Restrição de falhas para eventos
+   forall(i in IDiagnostico, j in setE[i])
+      d[i] <= e[j] + f[j];
+
+   // Restrição de diagnóstico falho
+   //forall(i in IDiagnostico)
+   //   BigM[i] * (d[i] - 1) + sum(j in setE[i]) f[j] <= vd[i];
+
+   // Garantir que os diagnósticos falhos não sejam negativos
+   //forall(i in IDiagnostico)
+   //   vd[i] >= 0;        
+   
+   // Função objetivo calculada
+   FO == 	W1 * (sum (j in JAlarmes) s[j]) + 
+   			W2 * (sum (j in JAlarmes) f[j]) + 
+   			W3 * (sum (i in IDiagnostico) d[i]);
+}
+
+execute DISPLAY {
+
+   // (opcional) marcadores para facilitar o parsing no Python
+   writeln("###RESULT_BEGIN###");
+
+   // Arrays pré-alocados + contadores (sem push)
+   var faltas = new Array(NbIDiagnostico);
+   var falsos = new Array(NbJAlarmes);
+   var falhos = new Array(NbJAlarmes);
+
+   var num_faltas = 0;
+   var num_falsos = 0;
+   var num_falhos = 0;
+
+   // marcadores p/ deduplicar
+   var marcouR = new Array(NbJAlarmes + 1); // união (ruídos)
+   var marcouF = new Array(NbJAlarmes + 1); // falhos já inseridos
+   for (var j = 1; j <= NbJAlarmes; j++) { marcouR[j] = 0; marcouF[j] = 0; }
+
+   // Faltas (d[i])
+   for (var i in IDiagnostico) {
+      if (d[i] > epsilon) {
+         faltas[num_faltas] = i;
+         num_faltas += 1;
+      }
+   }
+
+   // Falsos (s[j])
+   for (var j in JAlarmes) {
+      if (s[j] > epsilon) {
+         falsos[num_falsos] = j;
+         num_falsos += 1;
+         marcouR[j] = 1;
+      }
+   }
+
+   // Falhos (f[j]) apenas associados a diagnósticos ativados, sem repetir j
+   for (var i in IDiagnostico) {
+      if (d[i] > epsilon) {
+         for (var j in setE[i]) {
+            if (f[j] > epsilon) {
+               if (marcouF[j] == 0) {
+                  falhos[num_falhos] = j;
+                  num_falhos += 1;
+                  marcouF[j] = 1;
+               }
+               marcouR[j] = 1;
+            }
+         }
+      }
+   }
+
+   // --------- Impressão (stdout) ----------
+   write("Faltas encontradas: [");
+   for (var k = 0; k < num_faltas; k++) {
+      write(faltas[k]);
+      if (k < num_faltas - 1) write(", ");
+   }
+   writeln("]");
+
+   write("Falsos encontrados: [");
+   for (var k = 0; k < num_falsos; k++) {
+      write(falsos[k]);
+      if (k < num_falsos - 1) write(", ");
+   }
+   writeln("]");
+
+   write("Falhos encontrados: [");
+   for (var k = 0; k < num_falhos; k++) {
+      write(falhos[k]);
+      if (k < num_falhos - 1) write(", ");
+   }
+   writeln("]");
+
+   // União: Ruídos sem duplicatas (imprime em ordem crescente)
+   write("Ruidos encontrados: [");
+   var first = 1;
+   for (var j = 1; j <= NbJAlarmes; j++) {
+      if (marcouR[j] == 1) {
+         if (first == 0) write(", ");
+         write(j);
+         first = 0;
+      }
+   }
+   writeln("]");
+
+   // (opcional) estatísticas — seu parser ignora, então pode manter ou remover
+   writeln("FO = ", FO);
+   writeln("Tempo = ", cplex.getCplexTime());
+   writeln("Gap = ", cplex.getMIPRelativeGap());
+
+   writeln("###RESULT_END###");
+}
